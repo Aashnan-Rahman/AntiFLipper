@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+antiflipper_marks.txt
+/.venv/
+/.env
+/Code_Journal_Experiments/.locks/
+/Code_Journal_Experiments/data/
+/Code_Journal_Experiments/results/
+/Code_Journal_Experiments/analysis/
+/Code_Journal_Experiments/packages/
+/Code_Journal_Experiments/manifests/
+/Code_Journal_Experiments/CHECKLIST.md
+/Code_Journal_Experiments/checklist.csv
