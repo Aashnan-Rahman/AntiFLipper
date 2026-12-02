@@ -9,7 +9,7 @@ from .config import CC_V2, ExperimentConfig
 
 
 SEEDS = (7, 19, 31)
-PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3")
+PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3", "jrn")
 # Held out from every reported comparison; used only for hyperparameter sensitivity.
 SENSITIVITY_SEEDS = (101, 113, 127)
 
@@ -278,9 +278,95 @@ def rev3_jobs() -> list[ExperimentConfig]:
     return _dedupe(jobs)
 
 
+CR_CC_LOO = {**CR_CC, "class_reference": "loo"}
+CR_CC_SAMPLES = {**CR_CC, "trust_weighting": "samples"}
+RAW = {"method": "antiflipper"}  # unadjusted accuracy feedback (no residual, no cap)
+MEDIAN = {"method": "median"}
+MULTI_KRUM = {"method": "multi_krum"}
+FLAME = {"method": "flame"}
+FLTRUST = {"method": "fltrust"}  # MNIST (no BatchNorm); CIFAR uses FLTRUST_BN ids
+ROBUST = (MEDIAN, MULTI_KRUM, FLAME)
+
+
+def jrn_jobs() -> list[ExperimentConfig]:
+    """Journal extension (2026-12-01), priority-ordered and seed-major inside each block.
+
+    P1  leave-one-out class reference and sample-weighted trust on CIFAR-10 (do they fix
+        faking under skew / strong-skew accuracy?), and the MNIST robust-aggregation
+        baselines missing from the headline table.
+    P2  CIFAR-100 headline (third dataset, K=100) and MNIST under strong skew.
+    P3  larger federation: CIFAR-10, 100 clients, 20% sampled per round.
+    P4  CIFAR-100 IID, strong skew (attacked and clean), report faking.
+    P5  MNIST clean heterogeneity at alpha 0.5/1.0, report faking, partial flips.
+    """
+    def job(dataset, distribution, seed, experiment, variant, tags, **overrides):
+        return replace(base(dataset, distribution, variant["method"], seed, experiment),
+                       tags=tags, **{**{k: v for k, v in variant.items() if k != "method"}, **overrides})
+
+    skew = {"dirichlet_alpha": 0.1}
+    clean = {"malicious_client_fraction": 0.0}
+    faking = {"report_strategy": "clean_labels"}
+    cifar_attacked = (CR_CC, RAW, FEDAVG, FEDAVG_WEIGHTED, *ROBUST, LFIGHTER, FLTRUST_BN)
+    mnist_attacked = (CR_CC, FEDAVG, FEDAVG_WEIGHTED, *ROBUST, LFIGHTER, FLTRUST)
+    blocks: list[list[tuple]] = []  # each entry: (dataset, distribution, experiment, variant, overrides)
+
+    blocks.append(
+        [("CIFAR10", "NON_IID", "A8_adaptive_skew", CR_CC_LOO, {**skew, **faking}),
+         ("CIFAR10", "NON_IID", "A2_clean_heterogeneity", CR_CC_LOO, {**skew, **clean}),
+         ("CIFAR10", "NON_IID", "A2_attacked_heterogeneity", CR_CC_LOO, skew),
+         ("CIFAR10", "NON_IID", "A1_headline", CR_CC_LOO, {}),
+         ("CIFAR10", "NON_IID", "A7_adaptive_report", CR_CC_LOO, faking),
+         ("CIFAR10", "NON_IID", "A2_clean_heterogeneity", CR_CC_SAMPLES, {**skew, **clean}),
+         ("CIFAR10", "NON_IID", "A2_attacked_heterogeneity", CR_CC_SAMPLES, skew),
+         ("CIFAR10", "NON_IID", "A1_headline", CR_CC_SAMPLES, {})]
+        + [("MNIST", d, "A1_headline", v, {}) for d in ("NON_IID", "IID") for v in ROBUST])
+    blocks.append(
+        [("CIFAR100", "NON_IID", "A1_headline", v, {}) for v in (CR_CC, RAW, FEDAVG, *ROBUST, LFIGHTER, FLTRUST_BN)]
+        + [("MNIST", "NON_IID", "A2_attacked_heterogeneity", v, skew) for v in mnist_attacked]
+        + [("MNIST", "NON_IID", "A2_clean_heterogeneity", v, {**skew, **clean}) for v in (CR_CC, RAW, FEDAVG, FEDAVG_WEIGHTED)])
+    large = {"num_clients": 100, "participation": 0.2}
+    blocks.append(
+        [("CIFAR10", "NON_IID", "A11_large_federation", v, large) for v in (CR_CC, FEDAVG, MEDIAN, LFIGHTER, FLTRUST_BN)]
+        + [("CIFAR10", "NON_IID", "A11_large_federation", CR_CC, {**large, **clean})])
+    blocks.append(
+        [("CIFAR100", "NON_IID", "A2_attacked_heterogeneity", v, skew) for v in cifar_attacked]
+        + [("CIFAR100", "NON_IID", "A2_clean_heterogeneity", v, {**skew, **clean}) for v in (CR_CC, RAW, FEDAVG, FEDAVG_WEIGHTED)]
+        + [("CIFAR100", "IID", "A1_headline", v, {}) for v in (CR_CC, FEDAVG, *ROBUST, LFIGHTER, FLTRUST_BN)]
+        + [("CIFAR100", "NON_IID", "A2_clean_heterogeneity", v, {"dirichlet_alpha": a, **clean})
+           for a in (0.5, 1.0) for v in (CR_CC, RAW, FEDAVG)]
+        + [("CIFAR100", "NON_IID", "A7_adaptive_report", CR_CC, faking)])
+    blocks.append(
+        [("MNIST", "NON_IID", "A2_clean_heterogeneity", v, {"dirichlet_alpha": a, **clean})
+         for a in (0.5, 1.0) for v in (CR_CC, RAW, FEDAVG)]
+        + [("MNIST", "NON_IID", "A7_adaptive_report", CR_CC, faking)]
+        + [("MNIST", "NON_IID", "A4_partial_flip", v, {"label_poison_fraction": 0.5}) for v in (CR_CC, FEDAVG, LFIGHTER, FLTRUST)])
+
+    jobs: list[ExperimentConfig] = []
+    for number, block in enumerate(blocks, 1):
+        for seed in SEEDS:
+            for dataset, distribution, experiment, variant, overrides in block:
+                tags = HEADLINE_TAGS if (experiment == "A1_headline" and dataset == "MNIST") else ("JRN", f"P{number}")
+                jobs.append(job(dataset, distribution, seed, experiment, variant, tags, **overrides))
+    # Paper fill (added 2026-12-01, run right after P1): the empty cells of the v11 tables.
+    # Table I: BN-safe FLTrust on MNIST. Table II: raw reports + cap under attack and
+    # under report faking at alpha 1, and sample-weighted FedAvg under attack at alpha 1.
+    # Spliced in after P1 with their own tag, so no existing job id changes.
+    fill = [("MNIST", d, "A1_headline", FLTRUST_BN, {}) for d in ("NON_IID", "IID")]
+    fill += [("CIFAR10", "NON_IID", "A1_headline", BUDGET_ONLY, {}),
+             ("CIFAR10", "NON_IID", "A7_adaptive_report", BUDGET_ONLY, faking),
+             ("CIFAR10", "NON_IID", "A1_headline", FEDAVG_WEIGHTED, {})]
+    fill_jobs = [job(dataset, distribution, seed, experiment, variant, ("JRN", "FILL"), **overrides)
+                 for seed in SEEDS for dataset, distribution, experiment, variant, overrides in fill]
+    p1_end = len(blocks[0]) * len(SEEDS)
+    jobs = jobs[:p1_end] + fill_jobs + jobs[p1_end:]
+    return _dedupe(jobs)
+
+
 def build(profile: str) -> list[ExperimentConfig]:
     if profile == "smoke":
         return smoke_jobs()
+    if profile == "jrn":
+        return jrn_jobs()
     if profile == "cr":
         return cr_jobs()
     if profile == "fltrust_fix":

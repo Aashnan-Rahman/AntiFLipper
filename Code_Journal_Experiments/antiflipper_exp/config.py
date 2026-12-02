@@ -8,6 +8,17 @@ from typing import Any
 
 
 LABEL_MAP = {0: 1, 1: 0, 2: 3, 3: 2, 4: 5, 5: 4, 6: 7, 7: 6, 8: 9, 9: 8}
+DATASET_CLASSES = {"MNIST": 10, "CIFAR10": 10, "CIFAR100": 100, "SYNTHETIC": 10}
+
+
+def num_classes(dataset: str) -> int:
+    return DATASET_CLASSES[dataset]
+
+
+def label_map(dataset: str) -> list[int]:
+    """Pairwise label swap 0<->1, 2<->3, ... (k -> k xor 1). For 10 classes this is
+    exactly LABEL_MAP, so MNIST and CIFAR-10 attacks are unchanged."""
+    return [k ^ 1 for k in range(num_classes(dataset))]
 
 # Methods whose server logic is the AntiFLipper trust pipeline.
 #   antiflipper     accuracy reports only (submitted method)
@@ -32,7 +43,8 @@ KNOWN_METHODS = ANTIFLIPPER_METHODS | {"fedavg", "fedavg_weighted", "median", "t
 # Fields added after the first experiments were run. They are omitted from the
 # canonical form (and therefore from the config hash / job id) while they hold
 # their default value, so already-completed jobs keep their identity.
-_LATE_FIELDS_DEFAULTS = {"report_strategy": "honest", "consistency_z": 2.5, "max_exclusion_fraction": 1.0}
+_LATE_FIELDS_DEFAULTS = {"report_strategy": "honest", "consistency_z": 2.5, "max_exclusion_fraction": 1.0,
+                         "class_reference": "pooled", "trust_weighting": "uniform"}
 
 
 @dataclass(frozen=True)
@@ -82,6 +94,13 @@ class ExperimentConfig:
     # skewed clients, and each one removes classes from training (exclusion cascade).
     # 1.0 = no budget (all methods before antiflipper_cr).
     max_exclusion_fraction: float = 1.0
+    # antiflipper_cr* only. "pooled": per-class accuracy pooled over all reporting clients
+    # (paper method). "loo": leave-one-out, each client's expectation excludes its own
+    # counts, removing the self-inclusion bias of a client that dominates a class.
+    class_reference: str = "pooled"
+    # AntiFLipper aggregation weights. "uniform": trust only (paper method). "samples":
+    # trust times local sample count, as in sample-weighted FedAvg.
+    trust_weighting: str = "uniform"
 
     def validate(self) -> None:
         if self.method not in KNOWN_METHODS:
@@ -94,7 +113,11 @@ class ExperimentConfig:
             raise ValueError("max_exclusion_fraction must be in (0, 1]")
         if self.malicious_client_fraction > MAX_MALICIOUS_FRACTION + 1e-9:
             raise ValueError(f"malicious_client_fraction above the {MAX_MALICIOUS_FRACTION:.0%} threat-model bound")
-        if self.dataset not in {"MNIST", "CIFAR10", "SYNTHETIC"}:
+        if self.class_reference not in {"pooled", "loo"}:
+            raise ValueError("class_reference must be pooled or loo")
+        if self.trust_weighting not in {"uniform", "samples"}:
+            raise ValueError("trust_weighting must be uniform or samples")
+        if self.dataset not in DATASET_CLASSES:
             raise ValueError(f"Unsupported dataset: {self.dataset}")
         if self.distribution not in {"IID", "NON_IID"}:
             raise ValueError(f"Unsupported distribution: {self.distribution}")

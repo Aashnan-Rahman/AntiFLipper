@@ -42,10 +42,10 @@ def create_model(dataset: str, requested: str = "auto") -> nn.Module:
         return TinyCNN()
     if dataset == "MNIST":
         return CNNMNIST()
-    if dataset == "CIFAR10":
+    if dataset in ("CIFAR10", "CIFAR100"):
         from torchvision.models import resnet18
 
         model = resnet18(weights=None)
-        model.fc = nn.Linear(model.fc.in_features, 10)
+        model.fc = nn.Linear(model.fc.in_features, 10 if dataset == "CIFAR10" else 100)
         return model
     raise ValueError(dataset)

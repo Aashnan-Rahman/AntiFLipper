@@ -20,9 +20,9 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from .aggregators import AggregatorState, aggregate, update_consistency
-from .attacks import PartiallyPoisonedDataset
+from .attacks import PartiallyPoisonedDataset, supports_gather
 from .config import (ANTIFLIPPER_METHODS, CC_V2, CONSISTENCY_METHODS, CR_METHODS, HARD_EXCLUSION_METHODS,
-                     REPORT_METHODS, REPORT_REPLACEMENT_METHODS, ExperimentConfig, LABEL_MAP)
+                     REPORT_METHODS, REPORT_REPLACEMENT_METHODS, ExperimentConfig, LABEL_MAP, label_map, num_classes)
 
 # Methods that make an explicit per-round keep/drop decision (zero weight = flagged).
 # FedAvg, Median and Trimmed Mean never classify clients, so they get no detection metrics.
@@ -66,35 +66,46 @@ def seed_everything(seed: int) -> None:
     torch.backends.cudnn.benchmark = False
 
 
+def _identity(batch):
+    return batch
+
+
 def _loader(dataset: Dataset, batch_size: int, shuffle: bool, seed: int) -> DataLoader:
+    # Same sampler and generator as before; a tensor-backed dataset returns whole
+    # batches from __getitems__, so collation is the identity (same values and order).
     generator = torch.Generator().manual_seed(seed)
-    return DataLoader(dataset, batch_size=max(1, min(batch_size, len(dataset))), shuffle=shuffle, generator=generator, num_workers=0)
+    extra = {"collate_fn": _identity} if supports_gather(dataset) else {}
+    return DataLoader(dataset, batch_size=max(1, min(batch_size, len(dataset))), shuffle=shuffle, generator=generator, num_workers=0, **extra)
 
 
 @torch.no_grad()
-def evaluate(model: nn.Module, dataset: Dataset, batch_size: int, device: torch.device) -> dict[str, float]:
+def evaluate(model: nn.Module, dataset: Dataset, batch_size: int, device: torch.device,
+             classes: int = 10, mapping: list[int] | None = None) -> dict[str, float]:
+    """Test metrics. Counting is vectorized (bincount, lookup table) instead of the
+    earlier per-example Python loop; the integer counts and the summed loss are
+    identical."""
     model.eval()
-    correct = total = 0
     loss_total = 0.0
-    mapped_success = 0
-    mapped_eligible = 0
-    class_correct = np.zeros(10, dtype=np.int64)
-    class_total = np.zeros(10, dtype=np.int64)
+    lookup = torch.as_tensor(mapping if mapping is not None else [LABEL_MAP[k] for k in range(len(LABEL_MAP))], device=device)
+    correct_t = torch.zeros((), dtype=torch.long, device=device)
+    mapped_t = torch.zeros((), dtype=torch.long, device=device)
+    class_correct_t = torch.zeros(classes, dtype=torch.long, device=device)
+    class_total_t = torch.zeros(classes, dtype=torch.long, device=device)
+    total = 0
     criterion = nn.CrossEntropyLoss(reduction="sum")
     for data, target in _loader(dataset, batch_size, False, 0):
         data, target = data.to(device), torch.as_tensor(target, device=device, dtype=torch.long)
         output = model(data)
         prediction = output.argmax(dim=1)
         loss_total += float(criterion(output, target))
-        correct += int((prediction == target).sum())
+        hit = prediction == target
+        correct_t += hit.sum()
         total += len(target)
-        mapped = torch.as_tensor([LABEL_MAP[int(x)] for x in target], device=device)
-        mapped_success += int((prediction == mapped).sum())
-        mapped_eligible += len(target)
-        for cls in range(10):
-            mask = target == cls
-            class_total[cls] += int(mask.sum())
-            class_correct[cls] += int(((prediction == target) & mask).sum())
+        mapped_t += (prediction == lookup[target]).sum()
+        class_total_t += torch.bincount(target, minlength=classes)
+        class_correct_t += torch.bincount(target[hit], minlength=classes)
+    correct, mapped_success, mapped_eligible = int(correct_t), int(mapped_t), total
+    class_correct, class_total = class_correct_t.cpu().numpy(), class_total_t.cpu().numpy()
     valid = class_total > 0
     per_class = np.divide(class_correct[valid], class_total[valid]) if valid.any() else np.asarray([0.0])
     return {
@@ -129,7 +140,7 @@ def train_local(
     training_data: Dataset = dataset
     poisoned_examples = 0
     if attacked:
-        poisoned = PartiallyPoisonedDataset(dataset, cfg.label_poison_fraction, local_seed + 17)
+        poisoned = PartiallyPoisonedDataset(dataset, cfg.label_poison_fraction, local_seed + 17, label_map(cfg.dataset))
         training_data = poisoned
         poisoned_examples = poisoned.poisoned_examples
 
@@ -143,7 +154,7 @@ def train_local(
     eval_data = _evaluation_subset(report_source, cfg.eval_fraction, local_seed + 23)
     _sync(device)
     eval_started = time.perf_counter()
-    reported_accuracy, class_correct, class_count = _report_accuracy(model, eval_data, cfg.test_batch_size, device)
+    reported_accuracy, class_correct, class_count = _report_accuracy(model, eval_data, cfg.test_batch_size, device, num_classes(cfg.dataset))
     _sync(device)
     eval_seconds = time.perf_counter() - eval_started
 
@@ -170,9 +181,11 @@ def train_local(
                     layer.train()
             loss.backward()
             optimizer.step()
-            losses.append(float(loss.detach()))
+            # Kept on the device; read back once below (same float32 values, no per-step sync).
+            losses.append(loss.detach())
     _sync(device)
     train_seconds = time.perf_counter() - train_started
+    losses = torch.stack(losses).cpu().tolist()
     state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
     del model
     return ClientResult(client_id, state, float(np.mean(losses)), reported_accuracy, attacked, poisoned_examples,
@@ -224,17 +237,18 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-NUM_CLASSES = len(LABEL_MAP)
+NUM_CLASSES = len(LABEL_MAP)  # MNIST / CIFAR-10; per-dataset value: config.num_classes
 
 
 @torch.no_grad()
-def _report_accuracy(model: nn.Module, dataset: Dataset, batch_size: int, device: torch.device) -> tuple[float, np.ndarray, np.ndarray]:
+def _report_accuracy(model: nn.Module, dataset: Dataset, batch_size: int, device: torch.device,
+                     classes: int = NUM_CLASSES) -> tuple[float, np.ndarray, np.ndarray]:
     """What a real client computes for its report: accuracy, plus per-class correct
     and sample counts (two K-vectors of small integers) from the same forward pass.
     Same batches and predictions as `evaluate`, so the accuracy value is identical."""
     model.eval()
-    class_correct = torch.zeros(NUM_CLASSES, dtype=torch.long, device=device)
-    class_count = torch.zeros(NUM_CLASSES, dtype=torch.long, device=device)
+    class_correct = torch.zeros(classes, dtype=torch.long, device=device)
+    class_count = torch.zeros(classes, dtype=torch.long, device=device)
     for data, target in _loader(dataset, batch_size, False, 0):
         data, target = data.to(device), torch.as_tensor(target, device=device, dtype=torch.long)
         hit = (model(data).argmax(dim=1) == target).long()
@@ -334,15 +348,15 @@ def _update_trust(
     _normalize_trust(trust, excluded)
 
 
-def _report_bytes(method: str) -> int:
+def _report_bytes(method: str, classes: int = NUM_CLASSES) -> int:
     """Extra upload over FedAvg per client and round: one float32 accuracy, plus two
     int32 K-vectors (per-class correct and count) for the class-residual methods."""
     if method in CR_METHODS:
-        return 4 + 2 * 4 * NUM_CLASSES
+        return 4 + 2 * 4 * classes
     return 4 if method in REPORT_METHODS else 0
 
 
-def _class_residuals(results: list["ClientResult"], trust: dict[int, float]) -> dict[int, float]:
+def _class_residuals(results: list["ClientResult"], trust: dict[int, float], leave_one_out: bool = False) -> dict[int, float]:
     """Class-conditional residual of each report (antiflipper_cr*).
 
     a_hat[k] is the global model's accuracy on class k pooled over the reporting clients,
@@ -358,11 +372,19 @@ def _class_residuals(results: list["ClientResult"], trust: dict[int, float]) -> 
     if weights.sum() <= 0:
         weights = np.ones(len(results))
     pooled_count = weights @ count
+    pooled_correct = weights @ correct
     defined = pooled_count > 0
     class_accuracy = np.zeros(count.shape[1])
-    class_accuracy[defined] = (weights @ correct)[defined] / pooled_count[defined]
+    class_accuracy[defined] = pooled_correct[defined] / pooled_count[defined]
     residuals: dict[int, float] = {}
     for row, result in enumerate(results):
+        if leave_one_out:
+            # class_reference="loo": the reference for client i is pooled over the other
+            # clients only. Classes nobody else holds drop out of i's expectation.
+            others_count = pooled_count - weights[row] * count[row]
+            defined = others_count > 1e-12
+            class_accuracy = np.zeros(count.shape[1])
+            class_accuracy[defined] = (pooled_correct - weights[row] * correct[row])[defined] / others_count[defined]
         mask = defined & (count[row] > 0)
         total = count[row, mask].sum()
         expected = float(count[row, mask] @ class_accuracy[mask] / total) if total > 0 else result.reported_accuracy
@@ -486,7 +508,8 @@ def run_experiment(
     state_path.write_text(json.dumps({"status": "running", "job_id": cfg.job_id, "started_at": time.time()}, indent=2), encoding="utf-8")
     seed_everything(cfg.seed)
     device = resolve_device(cfg.device)
-    data: FederatedData = build_federated_data(cfg)
+    data: FederatedData = build_federated_data(cfg, device)
+    classes, mapping = num_classes(cfg.dataset), label_map(cfg.dataset)
     model = create_model(cfg.dataset, cfg.model).to(device)
     parameter_keys = tuple(name for name, param in model.named_parameters() if param.requires_grad)
     attackers_count = int(cfg.malicious_client_fraction * cfg.num_clients)
@@ -560,7 +583,7 @@ def run_experiment(
             defense_started = time.perf_counter()
             if cfg.method in CR_METHODS:
                 # Compare each client with the accuracy expected for its own label mix.
-                reports = _class_residuals(client_results, trust)
+                reports = _class_residuals(client_results, trust, leave_one_out=cfg.class_reference == "loo")
             inconsistent_ids: list[int] = []
             if cfg.method in CONSISTENCY_METHODS:
                 similarity_values, inconsistent = update_consistency([x.state for x in client_results], global_cpu, cfg.consistency_z)
@@ -601,7 +624,8 @@ def run_experiment(
             new_state, method_weights = aggregate(
                 cfg.method, [x.state for x in admitted], global_cpu, [x.client_id for x in admitted],
                 cfg.malicious_client_fraction, aggregator_state,
-                trust_weights=([trust[x.client_id] for x in admitted] if cfg.method in ANTIFLIPPER_METHODS
+                trust_weights=([trust[x.client_id] * (len(data.clients[x.client_id]) if cfg.trust_weighting == "samples" else 1)
+                                for x in admitted] if cfg.method in ANTIFLIPPER_METHODS
                                else [len(data.clients[x.client_id]) for x in admitted] if cfg.method == "fedavg_weighted"
                                else None),
                 root_state=root_state, seed=cfg.seed + round_index, parameter_keys=parameter_keys,
@@ -610,7 +634,7 @@ def run_experiment(
             aggregation_seconds = time.perf_counter() - aggregation_started
             model.load_state_dict(new_state)
             _sync(device); test_started = time.perf_counter()
-            test = evaluate(model, data.test, cfg.test_batch_size, device)
+            test = evaluate(model, data.test, cfg.test_batch_size, device, classes, mapping)
             _sync(device); test_eval_seconds = time.perf_counter() - test_started
             if cfg.method == "flame" and not np.isfinite(test["loss"]):
                 raise ValueError(f"FLAME produced non-finite test loss in round {round_index + 1}")
@@ -642,7 +666,7 @@ def run_experiment(
                 # Communication: every selected client downloads the global model and uploads
                 # its update (+4-byte accuracy scalar for report-based methods).
                 "download_bytes": len(selected) * model_bytes,
-                "upload_bytes": len(selected) * (model_bytes + _report_bytes(cfg.method)),
+                "upload_bytes": len(selected) * (model_bytes + _report_bytes(cfg.method, classes)),
                 "test_eval_seconds": test_eval_seconds,
                 "selected_clients": len(selected), "aggregated_clients": len(admitted), "excluded_clients": len(excluded),
                 "attacked_client_rounds": sum(x.attacked for x in client_results),
@@ -721,7 +745,7 @@ def run_experiment(
             # Per-client upload per round: full model (float32) for everyone, plus one
             # float32 accuracy scalar for AntiFLipper variants.
             "model_parameters": parameter_count,
-            "upload_bytes_per_client_round": model_bytes + _report_bytes(cfg.method),
+            "upload_bytes_per_client_round": model_bytes + _report_bytes(cfg.method, classes),
             "final_surviving_clients": cfg.num_clients - len(excluded),
             "mean_round_seconds": float(np.mean([x["round_seconds"] for x in rows])),
             # Rounds restored from a pre-timing checkpoint lack these columns; _mean skips them.

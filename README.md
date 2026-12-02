@@ -3,7 +3,7 @@
 AntiFLipper studies label-flipping defenses for federated image classification.
 The current runner includes class-conditional accuracy feedback, a last-layer
 consistency check, and a limit on client exclusions. It also includes baselines
-and ablations for MNIST and CIFAR-10.
+and ablations for MNIST, CIFAR-10, and CIFAR-100.
 
 This repository is a curated export of the project's code history. Retained
 commits use their original development dates. `Code/` contains the legacy
@@ -33,6 +33,7 @@ profiles generate the evaluation schedules:
 | `rev` | Skew and report faking, matched ablations, and sensitivity |
 | `rev2` | Sample-weighted FedAvg and partial-flip controls |
 | `rev3` | Partial participation and additional partial-flip baselines |
+| `jrn` | CIFAR-100, 100-client CIFAR-10, and experiments with alternative class references and trust weighting |
 
 Inspect a schedule before running it:
 

@@ -44,9 +44,13 @@ def _initialize_worker(stop_event: Any, worker_count: int) -> None:
     global _WORKER_STOP_EVENT
     _WORKER_STOP_EVENT = stop_event
     # Prevent N worker processes from each claiming every host CPU thread.
+    # ANTIFLIPPER_TORCH_THREADS pins the count: CPU-side reductions in aggregation
+    # (FLTrust, Median, ...) round differently with different thread counts, so a fixed
+    # value keeps runs bit-reproducible regardless of the number of workers.
     try:
         import torch
-        torch.set_num_threads(max(1, (os.cpu_count() or 1) // worker_count))
+        pinned = int(os.environ.get("ANTIFLIPPER_TORCH_THREADS", "0") or 0)
+        torch.set_num_threads(pinned if pinned > 0 else max(1, (os.cpu_count() or 1) // worker_count))
     except Exception:
         pass
 
