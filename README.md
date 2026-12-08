@@ -34,6 +34,7 @@ profiles generate the evaluation schedules:
 | `rev2` | Sample-weighted FedAvg and partial-flip controls |
 | `rev3` | Partial participation and additional partial-flip baselines |
 | `jrn` | CIFAR-100, 100-client CIFAR-10, and experiments with alternative class references and trust weighting |
+| `rev4` | Intermittent and delayed label flips on CIFAR-10, and trust-parameter sensitivity on MNIST |
 
 Inspect a schedule before running it:
 

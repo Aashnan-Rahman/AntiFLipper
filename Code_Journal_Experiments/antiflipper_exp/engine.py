@@ -259,6 +259,8 @@ def _report_accuracy(model: nn.Module, dataset: Dataset, batch_size: int, device
 
 
 def _attack_occurs(cfg: ExperimentConfig, client_id: int, round_index: int) -> bool:
+    if round_index < cfg.attack_start_round:
+        return False
     rng = np.random.default_rng(cfg.seed * 2_000_033 + round_index * 20_011 + client_id * 211)
     return bool(rng.random() < cfg.attack_round_probability)
 

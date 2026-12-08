@@ -9,7 +9,7 @@ from .config import CC_V2, ExperimentConfig
 
 
 SEEDS = (7, 19, 31)
-PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3", "jrn")
+PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3", "jrn", "rev4")
 # Held out from every reported comparison; used only for hyperparameter sensitivity.
 SENSITIVITY_SEEDS = (101, 113, 127)
 
@@ -362,6 +362,31 @@ def jrn_jobs() -> list[ExperimentConfig]:
     return _dedupe(jobs)
 
 
+def rev4_jobs() -> list[ExperimentConfig]:
+    """Attack-timing and trust-parameter sensitivity experiments.
+
+    Timing attacks on CIFAR-10 (alpha 1, 40% attackers): intermittent attackers that
+    flip in a random half of the rounds and act honestly otherwise, and delayed
+    attackers that are honest for the first half of training (building trust) and flip
+    from round 50 on. Sensitivity of the full method to the trust threshold rho and the
+    trust step eta on MNIST, same design and held-out seeds as A9_sensitivity_full."""
+    def job(dataset, seed, experiment, variant, **overrides):
+        return replace(base(dataset, "NON_IID", variant["method"], seed, experiment), tags=("REV4",),
+                       **{**{k: v for k, v in variant.items() if k != "method"}, **overrides})
+
+    jobs: list[ExperimentConfig] = []
+    for seed in SEEDS:
+        for variant in (CR_CC, FEDAVG, LFIGHTER, FLTRUST_BN):
+            jobs.append(job("CIFAR10", seed, "A12_intermittent", variant, attack_round_probability=0.5))
+        for variant in (CR_CC, FEDAVG):
+            jobs.append(job("CIFAR10", seed, "A13_delayed", variant, attack_start_round=50))
+    sensitivity = [{"rho_threshold": 0.025, "notes": "rho=0.025"}, {"rho_threshold": 0.1, "notes": "rho=0.1"},
+                   {"eta": 0.05, "notes": "eta=0.05"}, {"eta": 0.2, "notes": "eta=0.2"}]
+    for seed, ratio, change in itertools.product(SENSITIVITY_SEEDS, (0.4, 0.0), sensitivity):
+        jobs.append(job("MNIST", seed, "A9_sensitivity_full", {**CR_CC, **change}, malicious_client_fraction=ratio))
+    return _dedupe(jobs)
+
+
 def build(profile: str) -> list[ExperimentConfig]:
     if profile == "smoke":
         return smoke_jobs()
@@ -377,6 +402,8 @@ def build(profile: str) -> list[ExperimentConfig]:
         return rev2_jobs()
     if profile == "rev3":
         return rev3_jobs()
+    if profile == "rev4":
+        return rev4_jobs()
     if profile not in PROFILES:
         raise ValueError(f"Unknown profile: {profile}")
     reference = core_jobs()

@@ -44,7 +44,7 @@ KNOWN_METHODS = ANTIFLIPPER_METHODS | {"fedavg", "fedavg_weighted", "median", "t
 # canonical form (and therefore from the config hash / job id) while they hold
 # their default value, so already-completed jobs keep their identity.
 _LATE_FIELDS_DEFAULTS = {"report_strategy": "honest", "consistency_z": 2.5, "max_exclusion_fraction": 1.0,
-                         "class_reference": "pooled", "trust_weighting": "uniform"}
+                         "class_reference": "pooled", "trust_weighting": "uniform", "attack_start_round": 0}
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,9 @@ class ExperimentConfig:
     # AntiFLipper aggregation weights. "uniform": trust only (paper method). "samples":
     # trust times local sample count, as in sample-weighted FedAvg.
     trust_weighting: str = "uniform"
+    # Delayed attack: attackers train and report honestly before this round (0-based),
+    # building trust, and attack from it on. 0 = attack from the first round.
+    attack_start_round: int = 0
 
     def validate(self) -> None:
         if self.method not in KNOWN_METHODS:
@@ -117,6 +120,8 @@ class ExperimentConfig:
             raise ValueError("class_reference must be pooled or loo")
         if self.trust_weighting not in {"uniform", "samples"}:
             raise ValueError("trust_weighting must be uniform or samples")
+        if not 0 <= self.attack_start_round < self.rounds:
+            raise ValueError("attack_start_round must be in [0, rounds)")
         if self.dataset not in DATASET_CLASSES:
             raise ValueError(f"Unsupported dataset: {self.dataset}")
         if self.distribution not in {"IID", "NON_IID"}:
