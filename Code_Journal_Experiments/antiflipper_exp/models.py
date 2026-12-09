@@ -45,7 +45,21 @@ def create_model(dataset: str, requested: str = "auto") -> nn.Module:
     if dataset in ("CIFAR10", "CIFAR100"):
         from torchvision.models import resnet18
 
-        model = resnet18(weights=None)
-        model.fc = nn.Linear(model.fc.in_features, 10 if dataset == "CIFAR10" else 100)
+        classes = 10 if dataset == "CIFAR10" else 100
+        if requested in ("auto", "resnet18"):
+            # ImageNet stem (7x7 stride-2 conv + max-pool): used by all runs before rev5.
+            model = resnet18(weights=None)
+        elif requested == "resnet18_cifar":
+            # CIFAR stem: 3x3 stride-1 conv, no max-pool, so 32x32 inputs keep their resolution.
+            model = resnet18(weights=None)
+            model.conv1 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+            model.maxpool = nn.Identity()
+        elif requested == "resnet18_imagenet":
+            # ImageNet-pretrained weights with the original stem (same compute as "auto").
+            from torchvision.models import ResNet18_Weights
+            model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1)
+        else:
+            raise ValueError(f"Unknown model {requested!r} for {dataset}")
+        model.fc = nn.Linear(model.fc.in_features, classes)
         return model
     raise ValueError(dataset)

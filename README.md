@@ -46,6 +46,8 @@ python cli.py benchmark --profile core
 | `rev3` | Partial participation and additional partial-flip baselines |
 | `jrn` | CIFAR-100, 100-client CIFAR-10, and class-reference and trust-weighting variants |
 | `rev4` | Intermittent and delayed flipping on CIFAR-10 and trust sensitivity on MNIST |
+| `c100pilot` | Attack-free CIFAR-100 pilot comparing two ResNet-18 training recipes |
+| `c100v2` | CIFAR-100 experiments of `jrn` rerun with the CIFAR-stem ResNet-18 and augmentation |
 
 Use the same command to resume an interrupted run. Use the matched-workload
 benchmark to compare server costs. For training-time comparisons, keep the

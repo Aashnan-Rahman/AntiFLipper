@@ -9,7 +9,7 @@ from .config import CC_V2, ExperimentConfig
 
 
 SEEDS = (7, 19, 31)
-PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3", "jrn", "rev4")
+PROFILES = ("smoke", "core", "full", "cc_v2", "cr", "fltrust_fix", "rev", "rev2", "rev3", "jrn", "rev4", "c100pilot", "c100v2")
 # Held out from every reported comparison; used only for hyperparameter sensitivity.
 SENSITIVITY_SEEDS = (101, 113, 127)
 
@@ -387,7 +387,49 @@ def rev4_jobs() -> list[ExperimentConfig]:
     return _dedupe(jobs)
 
 
+# CIFAR training recipes for the CIFAR-100 rerun (2026-12-09). The jrn runs used the
+# ImageNet-stem ResNet-18 without augmentation and reached only ~40% even without attackers.
+RECIPE_CIFAR = {"model": "resnet18_cifar", "augment": True, "amp": True}
+RECIPE_PRETRAINED = {"model": "resnet18_imagenet", "augment": True, "amp": True}
+
+
+def c100pilot_jobs() -> list[ExperimentConfig]:
+    """Pilot (2026-12-09): attack-free FedAvg on CIFAR-100 with the two candidate recipes, one
+    seed, at IID, alpha 1 and alpha 0.1. Measures the clean accuracy ceiling and the time
+    per round of each recipe before the full CIFAR-100 rerun is sized."""
+    jobs: list[ExperimentConfig] = []
+    for recipe in (RECIPE_CIFAR, RECIPE_PRETRAINED):
+        for distribution, alpha in (("IID", 1.0), ("NON_IID", 1.0), ("NON_IID", 0.1)):
+            jobs.append(replace(base("CIFAR100", distribution, "fedavg", SEEDS[0], "A0_recipe_pilot"),
+                                tags=("C100PILOT",), malicious_client_fraction=0.0, dirichlet_alpha=alpha, **recipe))
+    return _dedupe(jobs)
+
+
+# Recipe for the full rerun, fixed after the pilot.
+RECIPE_C100 = RECIPE_CIFAR
+
+
+def c100v2_jobs() -> list[ExperimentConfig]:
+    """Full CIFAR-100 rerun (2026-12-09): every CIFAR-100 job of jrn (the runs behind the paper's
+    CIFAR-100 table and text) with the improved training recipe. Ordered so the table runs finish
+    first: attacked settings, then clean alpha 0.1 and faking, then clean alpha 0.5 and 1; seed-major
+    inside each tier, so one complete seed of a tier is available early."""
+    jobs = [replace(job, tags=("C100V2",), **RECIPE_C100) for job in jrn_jobs() if job.dataset == "CIFAR100"]
+
+    def tier(job: ExperimentConfig) -> int:
+        if job.malicious_client_fraction > 0 and job.report_strategy == "honest":
+            return 0
+        if job.dirichlet_alpha == 0.1 or job.report_strategy != "honest":
+            return 1
+        return 2
+    return _dedupe(sorted(jobs, key=lambda j: (tier(j), SEEDS.index(j.seed))))
+
+
 def build(profile: str) -> list[ExperimentConfig]:
+    if profile == "c100pilot":
+        return c100pilot_jobs()
+    if profile == "c100v2":
+        return c100v2_jobs()
     if profile == "smoke":
         return smoke_jobs()
     if profile == "jrn":

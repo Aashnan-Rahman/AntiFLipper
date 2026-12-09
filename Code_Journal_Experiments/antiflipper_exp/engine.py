@@ -17,6 +17,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 from torch import nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset, Subset
 
 from .aggregators import AggregatorState, aggregate, update_consistency
@@ -68,6 +69,20 @@ def seed_everything(seed: int) -> None:
 
 def _identity(batch):
     return batch
+
+
+def _augment_batch(data: torch.Tensor, generator: torch.Generator, pad: int = 4) -> torch.Tensor:
+    """Random crop (from a zero-padded image) and horizontal flip for an NCHW batch, on its device."""
+    n, _, h, w = data.shape
+    padded = F.pad(data, (pad, pad, pad, pad))
+    oy = torch.randint(0, 2 * pad + 1, (n,), device=data.device, generator=generator)
+    ox = torch.randint(0, 2 * pad + 1, (n,), device=data.device, generator=generator)
+    rows = (oy[:, None] + torch.arange(h, device=data.device))[:, :, None]          # n,h,1
+    cols = (ox[:, None] + torch.arange(w, device=data.device))[:, None, :]          # n,1,w
+    batch = torch.arange(n, device=data.device)[:, None, None]
+    cropped = padded.permute(0, 2, 3, 1)[batch, rows, cols].permute(0, 3, 1, 2)     # n,c,h,w
+    flip = torch.rand(n, device=data.device, generator=generator) < 0.5
+    return torch.where(flip[:, None, None, None], cropped.flip(3), cropped).contiguous()
 
 
 def _loader(dataset: Dataset, batch_size: int, shuffle: bool, seed: int) -> DataLoader:
@@ -164,10 +179,16 @@ def train_local(
     optimizer = torch.optim.SGD(model.parameters(), lr=cfg.learning_rate, momentum=cfg.momentum, weight_decay=cfg.weight_decay)
     criterion = nn.CrossEntropyLoss()
     losses: list[float] = []
+    augment_generator = None
+    if cfg.augment:
+        augment_generator = torch.Generator(device=device).manual_seed(local_seed + 31)
+    use_amp = cfg.amp and device.type == "cuda"
     for local_epoch in range(cfg.local_epochs):
         loader = _loader(training_data, cfg.local_batch_size, True, local_seed + local_epoch)
         for data, target in loader:
             data, target = data.to(device), torch.as_tensor(target, device=device, dtype=torch.long)
+            if augment_generator is not None:
+                data = _augment_batch(data, augment_generator)
             optimizer.zero_grad(set_to_none=True)
             # CIFAR-10 ResNet reaches 1×1 activations. A singleton batch can
             # still train its weights using the BatchNorm running statistics.
@@ -175,7 +196,8 @@ def train_local(
             if singleton:
                 for layer in batch_norm_layers:
                     layer.eval()
-            loss = criterion(model(data), target)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                loss = criterion(model(data), target)
             if singleton:
                 for layer in batch_norm_layers:
                     layer.train()
